@@ -77,6 +77,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 self._json(service.get_state(self.db_path))
                 return
+            if path == "/api/readings":
+                self._json(service.list_readings(self.db_path))
+                return
             m = re.fullmatch(r"/api/jobs/(\d+)", path)
             if m:
                 self._json(service.get_job(self.db_path, int(m.group(1))))
@@ -134,6 +137,26 @@ class Handler(BaseHTTPRequestHandler):
                 return int(value)
             except ValueError:
                 raise service.ServiceError(f"参数 {name} 必须是整数", 400, "invalid_field")
+
+        if path == "/api/readings/start":
+            printer = str(data.get("printer_id") or "").strip()
+            if not printer:
+                raise service.ServiceError("请选择打印机", 400, "invalid_printer")
+            self._json(service.start_reading(dbp, printer), 201)
+            return
+
+        if path == "/api/readings":
+            printer = str(data.get("printer_id") or "").strip()
+            if not printer:
+                raise service.ServiceError("请选择打印机", 400, "invalid_printer")
+            if isinstance(data.get("counter"), bool) or data.get("counter") is None:
+                raise service.ServiceError("缺少整数参数 counter", 400, "invalid_field")
+            try:
+                counter = int(data["counter"])
+            except (TypeError, ValueError):
+                raise service.ServiceError("参数 counter 必须是整数", 400, "invalid_field")
+            self._json(service.submit_reading(dbp, printer, counter), 201)
+            return
 
         if path == "/api/documents":
             result = service.create_document(dbp, str(data.get("title") or ""))

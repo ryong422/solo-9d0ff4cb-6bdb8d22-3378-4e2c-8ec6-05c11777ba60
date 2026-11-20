@@ -497,6 +497,220 @@ class ConcurrencyTests(BaseCase):
         self.assertEqual(body["code"], "printer_busy")
 
 
+class MeterReadingTests(BaseCase):
+    """抄表：相邻两次读数圈定区间，印面归类随纸张状态更新。"""
+
+    def start_reading(self, printer_id: str) -> dict:
+        code, body = self.srv.post("/api/readings/start", {"printer_id": printer_id})
+        self.assertEqual(code, 201, body)
+        return body
+
+    def submit_reading(self, printer_id: str, counter: int):
+        return self.srv.post("/api/readings", {"printer_id": printer_id, "counter": counter})
+
+    def checkins(self) -> list[dict]:
+        return self.state()["checkins"]
+
+    def last_checkin(self, printer_id: str) -> dict:
+        return [c for c in self.checkins() if c["printer_id"] == printer_id][-1]
+
+    def test_reading_requires_start(self):
+        code, body = self.submit_reading("P1", 10)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "no_draft")
+
+    def test_submit_rejected_when_printer_moved(self):
+        """抄数后机台又出了面：本次读数不登记，必须重新抄数。"""
+        job_id = self.finalize(self.make_doc("抄数后出纸", 4))["id"]
+        self.start(job_id, "P1")
+        self.start_reading("P1")
+        self.print_sheet(job_id, 1)  # 抄数之后又出 2 面
+        code, body = self.submit_reading("P1", 10)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "printer_moved")
+        self.assertEqual(self.checkins(), [], "被拒绝的读数不能留痕")
+        self.assertIsNone(self.printer("P1")["draft_system_faces"], "被拒绝后需重新开始抄数")
+
+        # 重新抄数后可以登记
+        self.start_reading("P1")
+        code, body = self.submit_reading("P1", 10)
+        self.assertEqual(code, 201, body)
+        self.assertEqual(body["counter"], 10)
+
+    def test_first_reading_has_no_interval(self):
+        self.start_reading("P1")
+        code, body = self.submit_reading("P1", 100)
+        self.assertEqual(code, 201, body)
+        self.assertFalse(body["has_interval"])
+        self.assertIsNone(body["difference"])
+        self.assertEqual(body["counts"]["total"], 0)
+
+    def test_interval_classification_updates_after_later_waste(self):
+        """纸张后来印完或作废，先前印面的归类要跟着更新。"""
+        job_id = self.finalize(self.make_doc("区间归类", 6))["id"]
+        self.start(job_id, "P1")
+        self.start_reading("P1")
+        self.submit_reading("P1", 100)          # 基线
+
+        # 第 1 张完整出纸（2 面）
+        self.print_sheet(job_id, 1)
+        # 第 2 张只出正面，抄数时仍是“待定”
+        self.print_side(job_id, "front", 2)
+        self.start_reading("P1")
+        code, checkin = self.submit_reading("P1", 103)
+        self.assertEqual(code, 201, checkin)
+        self.assertTrue(checkin["has_interval"])
+        self.assertEqual(checkin["delta_counter"], 3)
+        self.assertEqual(checkin["delta_system"], 3)
+        self.assertEqual(checkin["difference"], 0)
+        self.assertEqual(checkin["counts"]["complete"], 2)
+        self.assertEqual(checkin["counts"]["in_progress"], 1)
+        self.assertEqual(checkin["counts"]["scrapped"], 0)
+
+        # 后来卡纸，半张作废：同一区间的归类应实时变为作废
+        self.srv.post(f"/api/jobs/{job_id}/jam")
+        updated = self.last_checkin("P1")
+        self.assertEqual(updated["counts"]["scrapped"], 1)
+        self.assertEqual(updated["counts"]["in_progress"], 0)
+        self.assertEqual(updated["counts"]["complete"], 2)
+
+        # 续印完整后，作废的印面仍留在废纸一栏
+        self.srv.post(f"/api/jobs/{job_id}/stop")
+        self.srv.post(f"/api/jobs/{job_id}/switch", {})
+        for sheet in (2, 3):
+            self.print_sheet(job_id, sheet)
+        final = self.last_checkin("P1")
+        self.assertEqual(final["counts"]["scrapped"], 1, "作废的印面计入废纸")
+        self.assertEqual(final["counts"]["complete"], 2)
+        self.assertEqual(final["counts"]["in_progress"], 0)
+        self.assertEqual(final["faces_on_paper"], 3)
+
+    def test_paper_classification_never_counts_blank_back(self):
+        """末张留白的背面没有出过面，不计完整也不计作废。"""
+        job_id = self.finalize(self.make_doc("末张留白", 3))["id"]
+        self.start(job_id, "P1")
+        self.print_sheet(job_id, 1)
+        self.print_side(job_id, "front", 2)  # 末张只有正面
+        job = self.job(job_id)
+        by_sheet = {p["sheet_no"]: p for p in job["paper_faces"]}
+        self.assertEqual(by_sheet[1], {"sheet_no": 1, "complete": 2, "scrapped": 0, "in_progress": 0})
+        self.assertEqual(by_sheet[2], {"sheet_no": 2, "complete": 1, "scrapped": 0, "in_progress": 0})
+        self.assertEqual(job["printed_faces"], 3)
+
+    def test_counter_cannot_decrease(self):
+        self.start_reading("P1")
+        self.submit_reading("P1", 100)
+        self.start_reading("P1")
+        code, body = self.submit_reading("P1", 90)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "counter_decreased")
+
+    def test_jam_after_reading_reclassifies_pending_face(self):
+        """抄数提交后卡纸：该区间的待定印面转为作废，页面读数不变。"""
+        job_id = self.finalize(self.make_doc("抄数后卡纸", 4))["id"]
+        self.start(job_id, "P1")
+        self.start_reading("P1")
+        self.submit_reading("P1", 200)
+        self.print_side(job_id, "front", 1)
+        self.start_reading("P1")
+        code, checkin = self.submit_reading("P1", 201)
+        self.assertEqual(code, 201, checkin)
+        self.assertEqual(checkin["counts"]["in_progress"], 1)
+        self.assertEqual(checkin["delta_counter"], 1)
+
+        self.srv.post(f"/api/jobs/{job_id}/jam")
+        updated = self.last_checkin("P1")
+        self.assertEqual(updated["counter"], 201, "机身读数不因后续卡纸而改变")
+        self.assertEqual(updated["counts"]["in_progress"], 0)
+        self.assertEqual(updated["counts"]["scrapped"], 1)
+        self.assertEqual(updated["difference"], 0)
+
+    def test_printer_moved_after_copy_is_rejected_before_jam_too(self):
+        """抄数后机台出了面——不论是否卡纸，读数都不登记。"""
+        job_id = self.finalize(self.make_doc("抄数后卡纸再提交", 4))["id"]
+        self.start(job_id, "P1")
+        self.start_reading("P1")
+        self.print_side(job_id, "front", 1)
+        self.srv.post(f"/api/jobs/{job_id}/jam")  # 已出的面作废，但系统累计出面数仍变了
+        code, body = self.submit_reading("P1", 10)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "printer_moved")
+        self.assertEqual(self.checkins(), [])
+
+    def test_reading_survives_restart(self):
+        job_id = self.finalize(self.make_doc("抄数重启", 4))["id"]
+        self.start(job_id, "P1")
+        self.start_reading("P1")
+        self.submit_reading("P1", 500)
+        self.print_sheet(job_id, 1)
+        self.start_reading("P1")
+        self.submit_reading("P1", 502)
+
+        self.srv.close()
+        self.srv = ServerFixture(self.db_path)
+        checkins = self.checkins()
+        self.assertEqual([c["counter"] for c in checkins], [500, 502])
+        self.assertEqual(checkins[-1]["delta_counter"], 2)
+        self.assertEqual(checkins[-1]["counts"]["complete"], 2)
+
+    def test_readings_are_scoped_per_printer(self):
+        job1 = self.finalize(self.make_doc("一号机作业", 4))["id"]
+        job2 = self.finalize(self.make_doc("二号机作业", 4))["id"]
+        self.start(job1, "P1")
+        self.start(job2, "P2")
+        self.start_reading("P1")
+        self.submit_reading("P1", 10)
+        self.start_reading("P2")
+        self.submit_reading("P2", 20)
+        self.print_sheet(job1, 1)
+        self.start_reading("P1")
+        code, checkin = self.submit_reading("P1", 12)
+        self.assertEqual(code, 201, checkin)
+        self.assertEqual(len(checkin["faces"]), 2, "区间只圈本机台的印面")
+        self.assertTrue(all(f["job_id"] == job1 for f in checkin["faces"]))
+
+
+class MigrationTests(unittest.TestCase):
+    """旧库（无出纸序号列）升级后序号连续，抄表可用。"""
+
+    def test_old_database_is_backfilled(self):
+        import sqlite3
+        from printroom import db as dbmod
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "old.db")
+        dbmod.init_db(path)
+        doc = service.create_document(path, "旧库")
+        for i in range(4):
+            service.add_page(path, doc["id"], f"p{i}")
+        job_id = service.finalize_document(path, doc["id"])["id"]
+        service.start_job(path, job_id, "P1")
+        service.print_side(path, job_id, "front")
+        service.print_side(path, job_id, "back")
+        service.print_side(path, job_id, "front")
+
+        # 模拟旧库：去掉序号列
+        conn = sqlite3.connect(path)
+        conn.execute("ALTER TABLE sheet_attempts DROP COLUMN front_face_ordinal")
+        conn.execute("ALTER TABLE sheet_attempts DROP COLUMN back_face_ordinal")
+        conn.commit()
+        conn.close()
+
+        dbmod.init_db(path)  # 重新打开触发迁移
+        job = service.get_job(path, job_id)
+        ordinals = sorted(
+            o for r in job["records"] for o in (r["front_face_ordinal"], r["back_face_ordinal"])
+            if o is not None
+        )
+        self.assertEqual(ordinals, [1, 2, 3])
+
+        # 迁移后继续出纸，序号接着排
+        service.print_side(path, job_id, "back")
+        job = service.get_job(path, job_id)
+        self.assertEqual(job["records"][0]["back_face_ordinal"], 4)
+
+
 class ServiceDirectTests(unittest.TestCase):
     """直接调用领域层，验证幂等与校验（绕过 HTTP）。"""
 

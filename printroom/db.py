@@ -76,7 +76,9 @@ CREATE TABLE IF NOT EXISTS sheet_attempts (
     started_at       TEXT NOT NULL,
     front_printed_at TEXT,
     back_printed_at  TEXT,
-    ended_at         TEXT
+    ended_at         TEXT,
+    front_face_ordinal INTEGER,
+    back_face_ordinal  INTEGER
 );
 
 -- 每台打印机同时只能有一段活动打印段，或一段待停稳的卡纸段。
@@ -93,9 +95,29 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_complete_sheet
 CREATE UNIQUE INDEX IF NOT EXISTS ux_in_progress_attempt
     ON sheet_attempts(job_id) WHERE status = 'in_progress';
 
+-- 值班员抄录的机身累计读数。system_faces 是提交时系统记录的该机累计出面数，
+-- 用于把相邻两次读数之间的印面圈成一个区间；印面本身始终纪录在出纸记录上。
+CREATE TABLE IF NOT EXISTS meter_readings (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    printer_id   TEXT NOT NULL REFERENCES printers(id),
+    counter      INTEGER NOT NULL CHECK (counter >= 0),
+    system_faces INTEGER NOT NULL CHECK (system_faces >= 0),
+    recorded_at  TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS ix_segments_job ON print_segments(job_id);
 CREATE INDEX IF NOT EXISTS ix_attempts_job ON sheet_attempts(job_id);
 CREATE INDEX IF NOT EXISTS ix_attempts_segment ON sheet_attempts(segment_id);
+CREATE INDEX IF NOT EXISTS ix_readings_printer ON meter_readings(printer_id, id);
+
+-- 正在抄数的快照：网页显示这一刻的系统累计出面数，值班员照着抄机身读数。
+-- 提交时若该机又出了面，快照与当前系统出面数不一致，本次不登记。
+CREATE TABLE IF NOT EXISTS reading_drafts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    printer_id   TEXT NOT NULL UNIQUE REFERENCES printers(id),
+    system_faces INTEGER NOT NULL CHECK (system_faces >= 0),
+    created_at   TEXT NOT NULL
+);
 """
 
 
@@ -107,6 +129,52 @@ def connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """旧库补列并回填出纸序号。
+
+    出纸序号用于把抄数区间内的印面圈出来，必须与机身累计出面数一一对应。
+    旧库没有序号，这里按实际出纸时间（同一时刻按记录顺序、正面先于背面）
+    逐台机重排，保证序号连续且与已有的印面总数一致。
+    """
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(sheet_attempts)")
+    }
+    added = False
+    for column in ("front_face_ordinal", "back_face_ordinal"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE sheet_attempts ADD COLUMN {column} INTEGER")
+            added = True
+    if not added:
+        return
+    rows = conn.execute(
+        """
+        SELECT id, printer_id, front_printed, back_printed,
+               front_printed_at, back_printed_at, started_at
+          FROM sheet_attempts
+         ORDER BY id
+        """
+    ).fetchall()
+    events: dict[str, list[tuple[str, int, int, str]]] = {}
+    for row in rows:
+        for side, printed, printed_at in (
+            ("front", row["front_printed"], row["front_printed_at"]),
+            ("back", row["back_printed"], row["back_printed_at"]),
+        ):
+            if printed:
+                # 正反面同一秒时用 side 排序：正面（0）先于背面（1）。
+                order = 0 if side == "front" else 1
+                events.setdefault(row["printer_id"], []).append(
+                    (printed_at or row["started_at"] or "", row["id"], order, side)
+                )
+    for printer_id, items in events.items():
+        items.sort()
+        for ordinal, (_, attempt_id, _, side) in enumerate(items, start=1):
+            conn.execute(
+                f"UPDATE sheet_attempts SET {side}_face_ordinal = ? WHERE id = ?",
+                (ordinal, attempt_id),
+            )
+
+
 def init_db(db_path: str) -> None:
     parent = os.path.dirname(os.path.abspath(db_path))
     os.makedirs(parent, exist_ok=True)
@@ -114,11 +182,12 @@ def init_db(db_path: str) -> None:
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.executemany(
             "INSERT OR IGNORE INTO printers(id, name, position) VALUES (?, ?, ?)",
             [("P1", "一号机", 1), ("P2", "二号机", 2)],
         )
-        conn.execute("PRAGMA user_version = 1")
+        conn.execute("PRAGMA user_version = 2")
     finally:
         conn.close()
 

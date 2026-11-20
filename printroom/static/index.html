@@ -62,6 +62,29 @@
     </div>
     <p class="hint">完整出纸 = 该张纸要求的各个面都已输出；作废的半张不计入装订。</p>
   </section>
+
+  <section class="panel">
+    <h2>⑤ 抄表核对（按机台圈定区间）</h2>
+    <p class="hint">
+      先点“开始抄数”，网页锁定这一刻的系统累计出面数；值班员把机身累计读数抄进输入框提交。
+      抄数后所选机台若又出了面，本次读数不登记，请重新抄数。
+      相邻两次读数之间的印面按当前纸张状态归为完整 / 作废 / 待定。
+    </p>
+    <div id="meters" class="printers"></div>
+    <h3 class="subhead">核对结果</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>机台</th><th>区间</th><th>机身增量</th><th>系统出面数</th><th>差（系统−机身）</th>
+            <th>完整</th><th>作废</th><th>待定</th><th>区间内印面</th>
+          </tr>
+        </thead>
+        <tbody id="checkins"></tbody>
+      </table>
+    </div>
+    <p class="hint" id="waste-summary"></p>
+  </section>
 </main>
 
 <script src="/static/app.js"></script>

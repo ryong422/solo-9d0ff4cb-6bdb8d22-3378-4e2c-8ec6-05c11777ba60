@@ -22,8 +22,27 @@ docker compose up --build
 5. **确认停稳**：原机点“确认原机停稳”。停稳前已完整出纸的纸张全部保留，只有作废的半张需要重印。
 6. **换机**：对已停稳的作业点“换机派续单”，系统派给另一台打印机，从首张未完整出纸的那张开始**重印两面**。重复点击不会重复派单。
 7. **核对**：页面底部“出纸记录”按次列出每张纸的正/背面页码与状态；作业卡片里的“装订核对”只列完整出纸的纸张并按张号排序，按此顺序叠放即为原页序。
+8. **抄表核对**：见下节。
 
 页序规则：第 s 张纸正面印第 `2s-1` 页，背面印第 `2s` 页；`2s` 超过总页数时背面留白。
+
+## 抄表核对（哪台机把多少印面耗在废纸上）
+
+印面始终记在**出面机**上，出纸记录是唯一来源；机身读数只用于核对。
+
+1. 在“抄表核对”里对某台机点**开始抄数**。网页锁定这一刻的系统累计出面数，值班员照着此时点把机身累计读数抄进输入框。
+2. 点**提交读数**。
+   - 如果抄数之后该机又出了面，系统累计出面数已经变化，本次读数**不登记**，提示“请重新抄数”；快照随之作废，重新点“开始抄数”即可。
+   - 读数小于上次记录会被拒绝（`counter_decreased`）。
+3. 每次登记都会圈出**相邻两次读数**之间的区间：区间内的印面按纸张**当前**状态归为
+   - **完整**（该张已完整出纸）、
+   - **作废**（该张后来卡纸作废；废纸），
+   - **待定**（已出面但该张还没出完，尚未定稿）。
+4. 纸张后来印完或作废，先前印面的归类**实时更新**（不需要重新抄数）。末张留白的背面从未出过面，不计完整、也不计作废。
+5. 对照列：`机身增量 = 本次读数 − 上次读数`，`系统出面数 = 本次系统累计 − 上次系统累计`，`差 = 系统 − 机身`。正常应为 0，不为 0 标红。
+6. 最近一次抄数之后才出的印面还不属于任何区间，表格给出“尚未归入区间”的面数，等下一次抄数圈进去。
+
+数据都在 SQLite（命名卷）里，重启后读数与核对结果照旧可查。
 
 ## 本地运行（不装 Docker）
 
@@ -38,9 +57,9 @@ python3 -m printroom          # 默认 0.0.0.0:8000，数据库 data/printroom.d
 ## 测试与自检
 
 ```bash
-python3 -m unittest tests.test_printroom -v   # 24 个端到端用例
+python3 -m unittest tests.test_printroom -v   # 32 个端到端用例
 python3 scripts/check_ui.py                   # 静态页面与脚本引用一致性
-python3 scripts/demo.py                       # 跑通“半张卡纸”和“停稳前出纸”两条验收路径
+python3 scripts/demo.py                       # 跑通“半张卡纸”“停稳前出纸”“抄表区间”三条验收路径
 ```
 
 测试使用临时 SQLite 数据库和随机端口，不会污染 `data/`。
@@ -49,8 +68,9 @@ python3 scripts/demo.py                       # 跑通“半张卡纸”和“�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/state` | 文档、作业、打印机、出纸记录全量快照 |
-| GET | `/api/jobs/{id}` | 单个作业（含 `collation` 装订视图） |
+| GET | `/api/state` | 文档、作业、打印机、出纸记录、抄数与核对全量快照 |
+| GET | `/api/readings` | 抄数记录及每个区间核对结果 |
+| GET | `/api/jobs/{id}` | 单个作业（含 `collation` 装订视图与 `paper_faces` 每张印面归类） |
 | GET | `/api/documents/{id}` | 文档及页面 |
 | POST | `/api/documents` | 新建文档 `{title}` |
 | POST | `/api/documents/{id}/pages` | 追加一页 `{content}` |
@@ -61,12 +81,16 @@ python3 scripts/demo.py                       # 跑通“半张卡纸”和“�
 | POST | `/api/jobs/{id}/jam` | 报告卡纸（幂等） |
 | POST | `/api/jobs/{id}/stop` | 原机确认停稳（幂等） |
 | POST | `/api/jobs/{id}/switch` | 换机派续单 `{printer_id?}`（每个停稳段最多一份） |
+| POST | `/api/readings/start` | 开始抄数，锁定此刻系统累计出面数 `{printer_id}` |
+| POST | `/api/readings` | 提交机身累计读数 `{printer_id, counter}`；抄数后机台又出过面则拒绝 |
 
-错误返回 `{error, code}`，常见 `code`：`printer_busy`、`not_stopped`、`sheet_mismatch`、`empty_document`。
+错误返回 `{error, code}`，常见 `code`：`printer_busy`、`not_stopped`、`sheet_mismatch`、`empty_document`、`no_draft`、`printer_moved`、`counter_decreased`。
 
 ## 数据一致性
 
 - 写操作走 `BEGIN IMMEDIATE` 事务，`print_segments` 上有“每台打印机最多一个活动/卡纸段”的部分唯一索引。
 - `sheet_attempts(job_id, sheet_no) WHERE status='complete'` 唯一，保证同一张纸不会被计为两次完整出纸。
 - `print_segments.continued_from` 唯一，保证一个停稳段最多派生一份续单；并发重复请求返回同一份。
+- 每出一面就写入递增的 `front_face_ordinal` / `back_face_ordinal`（按每台机分别递增）。抄数区间用这两个序号圈定，印面来源只有 `sheet_attempts`，机身读数不参与计数。
+- `reading_drafts.printer_id` 唯一，一台机同时只有一份正在抄数的快照；抄数后机台又出纸时快照作废，必须重新抄数。
 - 进度全部落在 SQLite（`data/` 命名卷），服务重启后继续从数据库状态续印。

@@ -317,6 +317,17 @@ function renderJobs() {
           )),
         ),
       ) : null,
+      job.paper_faces && job.paper_faces.length ? el("div", {},
+        el("div", { class: "muted", text: "各张印面归类（完整 / 作废 / 待定）：" }),
+        el("div", { class: "collation" },
+          ...job.paper_faces.map((p) => el("span", { class: "sheet-chip" },
+            el("b", { text: `第${p.sheet_no}张` }),
+            ` 完整 ${p.complete}`,
+            p.scrapped ? el("span", { class: "waste-text", text: ` / 作废 ${p.scrapped}` }) : ` / 作废 ${p.scrapped}`,
+            p.in_progress ? el("span", { class: "pending-text", text: ` / 待定 ${p.in_progress}` }) : ` / 待定 ${p.in_progress}`,
+          )),
+        ),
+      ) : null,
       el("div", { class: "actions" },
         job.status === "stopped" ? el("button", { class: "small", type: "button", text: "换机派续单",
           onclick: () => act(() => api("POST", `/api/jobs/${job.id}/switch`, {}), "已派续单") }) : null,
@@ -366,6 +377,129 @@ function render() {
   renderPrinters();
   renderJobs();
   renderRecords();
+  renderMeters();
+  renderCheckins();
+}
+
+// ---------------------------------------------------------------- 抄表核对
+
+function fmtDuration(startIso, endIso) {
+  if (!startIso) return "—";
+  const start = new Date(startIso).getTime();
+  const end = endIso ? new Date(endIso).getTime() : Date.now();
+  if (Number.isNaN(start) || Number.isNaN(end)) return "—";
+  const secs = Math.max(0, Math.round((end - start) / 1000));
+  if (secs < 60) return `${secs} 秒`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins} 分钟`;
+  return `${(mins / 60).toFixed(1)} 小时`;
+}
+
+function deltaText(value) {
+  if (value === null || value === undefined) return "—";
+  return value > 0 ? `+${value}` : String(value);
+}
+
+function renderMeters() {
+  const { printers, readings } = state.data;
+  const wrap = document.getElementById("meters");
+  wrap.replaceChildren();
+  for (const printer of printers) {
+    const panel = el("div", { class: "printer" });
+    const last = [...readings].reverse().find((r) => r.printer_id === printer.id) || null;
+    // 上次抄数之后又出的印面，尚未归入任何区间。
+    const unreconciled = printer.system_faces - printer.last_system_faces;
+    panel.append(el("div", { class: "head" },
+      el("span", { class: "name", text: printer.name }),
+      el("span", { class: "muted", text: `系统累计 ${printer.system_faces} 面` }),
+    ));
+    if (unreconciled > 0) {
+      panel.append(el("div", { class: "muted small-line",
+        text: printer.last_counter === null
+          ? `尚未抄过数，这 ${unreconciled} 面还未归入任何区间。`
+          : `上次抄数后新出 ${unreconciled} 面，下次抄数时归入新区间。` }));
+    }
+
+    if (printer.draft_started_at) {
+      panel.append(
+        el("div", { class: "draft" },
+          el("b", { text: "抄数中" }),
+          el("span", { text: `系统锁定 ${printer.draft_system_faces} 面` }),
+          el("span", { class: "muted", text: `自 ${fmtTime(printer.draft_started_at)}（${fmtDuration(printer.draft_started_at)} 前开始）` }),
+        ),
+      );
+      const input = el("input", { type: "number", min: "0", step: "1", placeholder: "机身累计读数", class: "counter-input" });
+      panel.append(el("div", { class: "actions" },
+        input,
+        el("button", { class: "small", type: "button", text: "提交读数",
+          onclick: () => {
+            const value = input.value.trim();
+            if (value === "") { showBanner("请填写机身累计读数"); return; }
+            act(() => api("POST", "/api/readings", { printer_id: printer.id, counter: Number(value) }),
+              "读数已登记");
+          } }),
+        el("button", { class: "ghost small", type: "button", text: "重新抄数",
+          onclick: () => act(() => api("POST", "/api/readings/start", { printer_id: printer.id }),
+            "已重新锁定当前系统累计出面数") }),
+      ));
+      if (printer.system_faces !== printer.draft_system_faces) {
+        panel.append(el("div", { class: "moved" },
+          `抄数后该机又出了 ${printer.system_faces - printer.draft_system_faces} 面；此时提交会被拒绝，请重新抄数。`));
+      }
+    } else {
+      panel.append(
+        el("div", { class: "body", text: last ? `上次读数 ${last.counter}（${fmtTime(last.recorded_at)}）` : "尚未抄过数。" }),
+        el("div", { class: "actions" },
+          el("button", { class: "small", type: "button", text: "开始抄数",
+            onclick: () => act(() => api("POST", "/api/readings/start", { printer_id: printer.id }),
+              "已锁定当前系统累计出面数，请抄录机身读数") }),
+        ),
+      );
+    }
+    wrap.append(panel);
+  }
+}
+
+function renderCheckins() {
+  const tbody = document.getElementById("checkins");
+  tbody.replaceChildren();
+  const { checkins } = state.data;
+  if (!checkins || !checkins.length) {
+    tbody.append(el("tr", {}, el("td", { class: "empty-row", colspan: "9", text: "还没有抄数记录。" })));
+    document.getElementById("waste-summary").textContent = "";
+    return;
+  }
+  for (const c of checkins) {
+    const interval = c.has_interval
+      ? `${c.previous_counter} → ${c.counter}`
+      : `${c.counter}（首个读数）`;
+    const counts = c.counts || {};
+    tbody.append(el("tr", { class: c.has_interval && !c.classified ? "pending" : "" },
+      el("td", { text: c.printer_name }),
+      el("td", { class: "mono", text: interval }),
+      el("td", { class: "mono", text: c.has_interval ? deltaText(c.delta_counter) : "—" }),
+      el("td", { class: "mono", text: c.has_interval ? String(c.delta_system) : "—" }),
+      el("td", { class: `mono${c.has_interval && c.difference !== 0 ? " diff" : ""}`,
+        text: c.has_interval ? deltaText(c.difference) : "—" }),
+      el("td", { class: "mono", text: c.has_interval ? String(counts.complete ?? 0) : "—" }),
+      el("td", { class: "mono", text: c.has_interval ? String(counts.scrapped ?? 0) : "—" }),
+      el("td", { class: "mono", text: c.has_interval ? String(counts.in_progress ?? 0) : "—" }),
+      el("td", { class: "mono", text: c.has_interval ? String(counts.total ?? 0) : "—" }),
+    ));
+  }
+  // 废纸统计：所有已登记区间内转为“作废”的印面数，按机台累计。
+  const waste = new Map();
+  let pending = 0;
+  for (const c of checkins) {
+    if (!c.has_interval) continue;
+    const scrapped = (c.counts && c.counts.scrapped) || 0;
+    waste.set(c.printer_name, (waste.get(c.printer_name) || 0) + scrapped);
+    pending += (c.counts && c.counts.tail_pending) || 0;
+  }
+  const parts = [...waste.entries()].map(([name, n]) => `${name} ${n} 面`);
+  let text = parts.length ? `已登记区间内的作废印面：${parts.join(" · ")}。` : "已登记区间内暂无作废印面。";
+  if (pending) text += ` 另有 ${pending} 面在最近一次抄数之后才出，尚未归入区间，等下次抄数。`;
+  document.getElementById("waste-summary").textContent = text;
 }
 
 document.getElementById("doc-form").addEventListener("submit", async (event) => {

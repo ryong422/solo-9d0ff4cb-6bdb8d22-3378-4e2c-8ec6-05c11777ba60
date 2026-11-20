@@ -107,6 +107,57 @@ def main() -> int:
         _, job = call(base, "GET", f"/api/jobs/{job2}")
         print(f"  作业状态 {job['status']}，完整出纸 {job['printed_sheets']}/{job['total_sheets']} 张")
 
+        show("试跑三：抄表圈定区间（机身读数 vs 系统出面数）")
+        job3 = make_job("抄表演示", 6)
+        post(f"/api/jobs/{job3}/start", {"printer_id": "P1"})
+        post("/api/readings/start", {"printer_id": "P1"})
+        _, first = post("/api/readings", {"printer_id": "P1", "counter": 1000})
+        print(f"  一号机起始读数 {first['counter']}，系统累计 {first['system_faces']} 面（区间下沿）")
+
+        print("  第 1 张完整出纸（2 面），第 2 张只出正面")
+        sheet(job3, 1)
+        post(f"/api/jobs/{job3}/print", {"side": "front", "sheet_no": 2})
+        post("/api/readings/start", {"printer_id": "P1"})
+        code, reading = post("/api/readings", {"printer_id": "P1", "counter": 1003})
+        counts = reading["counts"]
+        print(
+            f"  区间 {reading['previous_counter']} → {reading['counter']}："
+            f"完整 {counts['complete']} / 作废 {counts['scrapped']} / 待定 {counts['in_progress']}；"
+            f"机身增量 {reading['delta_counter']}，系统出面 {reading['delta_system']}，差 {reading['difference']}"
+        )
+
+        print("  第 2 张随后卡纸：同一区间里那 1 面待定应转为作废")
+        post(f"/api/jobs/{job3}/jam")
+        post(f"/api/jobs/{job3}/stop")
+        _, checkins = call(base, "GET", "/api/readings")
+        same = [c for c in checkins["checkins"] if c["id"] == reading["id"]][-1]
+        fresh = same["counts"]
+        print(
+            f"  实时更新后：完整 {fresh['complete']} / 作废 {fresh['scrapped']} / 待定 {fresh['in_progress']}"
+            + (f"；另有 {fresh['tail_pending']} 面在抄数后才出，等下次抄数" if fresh.get("tail_pending") else "")
+        )
+
+        post(f"/api/jobs/{job3}/switch", {})
+        print("  第 2 张由二号机重印，随后第 2、3 张完整出纸")
+        sheet(job3, 2)
+        sheet(job3, 3)
+
+        print("  另起作业占用一号机，抄数后机台又出纸，本次读数应被拒绝")
+        job4 = make_job("抄数后又出纸", 4)
+        post(f"/api/jobs/{job4}/start", {"printer_id": "P1"})
+        post("/api/readings/start", {"printer_id": "P1"})
+        sheet(job4, 1)
+        code, body = post("/api/readings", {"printer_id": "P1", "counter": 1005})
+        print(f"  提交 -> {code} {body.get('code', body.get('error'))}（请重新抄数）")
+        post("/api/readings/start", {"printer_id": "P1"})
+        code, reading2 = post("/api/readings", {"printer_id": "P1", "counter": 1005})
+        counts2 = reading2["counts"]
+        print(
+            f"  重新抄数后区间 {reading2['previous_counter']} → {reading2['counter']}："
+            f"完整 {counts2['complete']} / 作废 {counts2['scrapped']} / 待定 {counts2['in_progress']}；"
+            f"机身增量 {reading2['delta_counter']}，系统出面 {reading2['delta_system']}，差 {reading2['difference']}"
+        )
+
         show("出纸记录（网页“出纸记录”表同源）")
         _, state = call(base, "GET", "/api/state")
         for rec in reversed(state["records"]):

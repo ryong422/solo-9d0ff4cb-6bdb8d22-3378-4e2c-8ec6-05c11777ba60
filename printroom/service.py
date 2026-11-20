@@ -36,6 +36,12 @@ STATUS_LABELS = {
     "continuation": "换机续单",
 }
 
+FACE_LABELS = {
+    "complete": "完整",
+    "scrapped": "作废",
+    "in_progress": "待定",
+}
+
 
 class ServiceError(Exception):
     def __init__(self, message: str, status: int = 409, code: str = "conflict"):
@@ -102,6 +108,50 @@ def _printer_is_free(conn: sqlite3.Connection, printer_id: str) -> bool:
 
 def _require_printer(conn: sqlite3.Connection, printer_id: str) -> sqlite3.Row:
     return _require(conn, "SELECT * FROM printers WHERE id = ?", (printer_id,))
+
+
+def max_face_ordinal(conn: sqlite3.Connection, printer_id: str, exclude_attempt: Optional[int] = None) -> int:
+    """该打印机出过的最大印面序号。
+
+    出纸记录是唯一的印面来源，机身读数只用于核对。注意 SQLite 对
+    `COALESCE(MAX(a), MAX(b))` 在空表上不返回行，所以两条聚合分开取。
+    """
+    clause = " AND id != ?" if exclude_attempt is not None else ""
+    args: tuple = (printer_id, exclude_attempt) if exclude_attempt is not None else (printer_id,)
+    row = conn.execute(
+        f"SELECT COALESCE(MAX(front_face_ordinal), 0) AS f, "
+        f"COALESCE(MAX(back_face_ordinal), 0) AS b "
+        f"FROM sheet_attempts WHERE printer_id = ?{clause}",
+        args,
+    ).fetchone()
+    return max(row["f"] or 0, row["b"] or 0)
+
+
+def _assign_face_ordinals(conn: sqlite3.Connection, attempt_id: int) -> None:
+    """为本次新出的面分配序号，作为两次抄数之间圈定区间的依据。
+
+    每出一面就编号一次：本机台的印面按出纸先后严格递增，与机身累计读数
+    的增量一一对应，因此两次读数之间可以用序号圈出属于该区间的印面。
+    """
+    attempt = conn.execute("SELECT * FROM sheet_attempts WHERE id = ?", (attempt_id,)).fetchone()
+    if attempt is None:
+        return
+    for side in ("front", "back"):
+        if attempt[f"{side}_printed"] and attempt[f"{side}_face_ordinal"] is None:
+            base = max_face_ordinal(conn, attempt["printer_id"], attempt["id"])
+            # 同一张纸上已经编过号的面也占序号，正反面不能共用同一个号。
+            own = max(
+                attempt["front_face_ordinal"] or 0,
+                attempt["back_face_ordinal"] or 0,
+            )
+            ordinal = max(base, own) + 1
+            conn.execute(
+                f"UPDATE sheet_attempts SET {side}_face_ordinal = ? WHERE id = ?",
+                (ordinal, attempt["id"]),
+            )
+            attempt = conn.execute(
+                "SELECT * FROM sheet_attempts WHERE id = ?", (attempt["id"],)
+            ).fetchone()
 
 
 def _new_attempt(
@@ -319,6 +369,8 @@ def print_side(
                 "UPDATE sheet_attempts SET back_printed = 1, back_printed_at = ? WHERE id = ?",
                 (ts, attempt["id"]),
             )
+        # 每出一面立即编号，抄数区间据此圈定。
+        _assign_face_ordinals(conn, attempt["id"])
 
         refreshed = _require(
             conn, "SELECT * FROM sheet_attempts WHERE id = ?", (attempt["id"],)
@@ -360,7 +412,7 @@ def report_jam(db_path: str, job_id: int) -> dict[str, Any]:
             )
         conn.execute(
             "UPDATE print_segments SET status = 'jammed', ended_at = ?, note = ? WHERE id = ?",
-            ("卡纸，等待原机停稳", ts, segment["id"]),
+            (ts, "卡纸，等待原机停稳", segment["id"]),
         )
         conn.execute("UPDATE jobs SET status = 'jammed' WHERE id = ?", (job_id,))
         return _serialize_job(conn, _get_job(conn, job_id))
@@ -385,7 +437,7 @@ def confirm_stopped(db_path: str, job_id: int) -> dict[str, Any]:
         # 只改打印段状态；sheet_attempts 里已完整出纸的记录一律保留。
         conn.execute(
             "UPDATE print_segments SET status = 'stopped', ended_at = ?, note = ? WHERE id = ?",
-            ("已确认停稳，待换机续印", ts, segment["id"]),
+            (ts, "已确认停稳，待换机续印", segment["id"]),
         )
         conn.execute("UPDATE jobs SET status = 'stopped' WHERE id = ?", (job_id,))
         return _serialize_job(conn, _get_job(conn, job_id))
@@ -459,8 +511,272 @@ def switch_job(
 
 
 # --------------------------------------------------------------------------
-# 查询与序列化
+# 抄表与区间核对
 # --------------------------------------------------------------------------
+
+
+def paper_face_counts(conn: sqlite3.Connection, job_id: int) -> dict[int, dict[str, int]]:
+    """每张纸的印面：出过的面按当前归类计入，从未出过的面留白不计。
+
+    归类随纸张后续状态更新：完整出纸的全部面记“完整”，作废的已经出过的
+    面转“作废”，仍在出纸中的只记已出的面为“待定”。末张留白的背面没有出过，
+    因此既不算完整也不算作废。
+    """
+    counts: dict[int, dict[str, int]] = {}
+    for a in conn.execute(
+        "SELECT * FROM sheet_attempts WHERE job_id = ? ORDER BY sheet_no, id", (job_id,)
+    ):
+        bucket = counts.setdefault(a["sheet_no"], {"complete": 0, "scrapped": 0, "in_progress": 0})
+        for side in ("front", "back"):
+            if not a[f"{side}_printed"]:
+                continue
+            bucket["complete" if a["status"] == "complete" else
+                   "scrapped" if a["status"] == "scrapped" else "in_progress"] += 1
+    return counts
+
+
+def _faces_for_printer(conn: sqlite3.Connection, printer_id: str, job_id: Optional[int] = None) -> list[dict[str, Any]]:
+    """按出纸序号取出某台打印机出过的面，附带纸张当前归类与区块标记。"""
+    clause = "AND a.job_id = ?" if job_id is not None else ""
+    args: tuple = (printer_id, job_id) if job_id is not None else (printer_id,)
+    faces: list[dict[str, Any]] = []
+    for row in conn.execute(
+        f"""
+        SELECT a.id, a.job_id, a.sheet_no, a.status, a.front_printed, a.back_printed,
+               a.segment_id, d.title,
+               a.front_face_ordinal, a.back_face_ordinal
+          FROM sheet_attempts a
+          JOIN jobs j ON j.id = a.job_id
+          JOIN documents d ON d.id = j.document_id
+         WHERE a.printer_id = ? {clause}
+         ORDER BY a.id
+        """,
+        args,
+    ):
+        category = ("complete" if row["status"] == "complete"
+                    else "scrapped" if row["status"] == "scrapped" else "in_progress")
+        for side, label in (("front", "正面"), ("back", "背面")):
+            ordinal = row[f"{side}_face_ordinal"]
+            if ordinal is None or not row[f"{side}_printed"]:
+                continue
+            faces.append({
+                "attempt_id": row["id"],
+                "job_id": row["job_id"],
+                "job_title": row["title"],
+                "sheet_no": row["sheet_no"],
+                "side": side,
+                "side_label": label,
+                "face_ordinal": ordinal,
+                "category": category,
+            })
+    faces.sort(key=lambda f: f["face_ordinal"])
+    return faces
+
+
+def system_face_total(conn: sqlite3.Connection, printer_id: str) -> int:
+    return conn.execute(
+        "SELECT COALESCE(SUM(front_printed + back_printed), 0) "
+        "FROM sheet_attempts WHERE printer_id = ?",
+        (printer_id,),
+    ).fetchone()[0]
+
+
+def _counts(faces: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "complete": sum(1 for f in faces if f["category"] == "complete"),
+        "scrapped": sum(1 for f in faces if f["category"] == "scrapped"),
+        "in_progress": sum(1 for f in faces if f["category"] == "in_progress"),
+        "total": len(faces),
+    }
+
+
+def start_reading(db_path: str, printer_id: str) -> dict[str, Any]:
+    """开始一次抄数：记下这一刻该机的累计出面数，值班员据此抄机身读数。
+
+    同一台机重复点击“开始抄数”会刷新快照，之前那一刻作废。
+    """
+    with db.transaction(db_path) as conn:
+        _require_printer(conn, printer_id)
+        faces = system_face_total(conn, printer_id)
+        conn.execute(
+            "INSERT INTO reading_drafts(printer_id, system_faces, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(printer_id) DO UPDATE SET system_faces = excluded.system_faces, "
+            "created_at = excluded.created_at",
+            (printer_id, faces, now_iso()),
+        )
+        row = conn.execute(
+            "SELECT d.*, p.name AS printer_name FROM reading_drafts d "
+            "JOIN printers p ON p.id = d.printer_id WHERE d.printer_id = ?",
+            (printer_id,),
+        ).fetchone()
+        return _draft_dict(row)
+
+
+def _draft_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "printer_id": row["printer_id"],
+        "printer_name": row["printer_name"],
+        "system_faces": row["system_faces"],
+        "started_at": row["created_at"],
+    }
+
+
+def _current_drafts(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    return {
+        row["printer_id"]: _draft_dict(row)
+        for row in conn.execute(
+            "SELECT d.*, p.name AS printer_name FROM reading_drafts d "
+            "JOIN printers p ON p.id = d.printer_id"
+        )
+    }
+
+
+def submit_reading(db_path: str, printer_id: str, counter: int) -> dict[str, Any]:
+    """提交抄数。若该机在抄数之后又出了面，本次不登记，要求重新抄数。
+
+    区间上沿取抄数开始时的系统累计出面数；如果提交时系统值更大，说明
+    读数不是同一时点的，直接拒绝（`printer_moved`）。
+    """
+    if counter < 0:
+        raise ServiceError("读数不能为负数", status=400, code="invalid_counter")
+    try:
+        with db.transaction(db_path) as conn:
+            return _submit_reading(conn, printer_id, counter)
+    except ServiceError as exc:
+        if exc.code == "printer_moved":
+            # 事务回滚会把作废快照一起回滚，所以拒绝之后单独清掉快照，
+            # 让值班员必须重新点“开始抄数”。
+            with db.transaction(db_path) as conn:
+                conn.execute("DELETE FROM reading_drafts WHERE printer_id = ?", (printer_id,))
+        raise
+
+
+def _submit_reading(conn: sqlite3.Connection, printer_id: str, counter: int) -> dict[str, Any]:
+    _require_printer(conn, printer_id)
+    draft = conn.execute(
+        "SELECT * FROM reading_drafts WHERE printer_id = ?", (printer_id,)
+    ).fetchone()
+    faces = system_face_total(conn, printer_id)
+    if draft is None:
+        raise ServiceError("请先开始抄数，再提交机身读数", code="no_draft")
+    if draft["system_faces"] != faces:
+        raise ServiceError(
+            f"抄数后该机又出了 {faces - draft['system_faces']} 面，本次读数作废；请重新抄数",
+            code="printer_moved",
+        )
+    previous = conn.execute(
+        "SELECT * FROM meter_readings WHERE printer_id = ? ORDER BY id DESC LIMIT 1",
+        (printer_id,),
+    ).fetchone()
+    if previous is not None and counter < previous["counter"]:
+        raise ServiceError(
+            f"读数小于上次记录的 {previous['counter']}，请核实机身读数",
+            code="counter_decreased",
+        )
+    cur = conn.execute(
+        "INSERT INTO meter_readings(printer_id, counter, system_faces, recorded_at) "
+        "VALUES (?, ?, ?, ?)",
+        (printer_id, counter, draft["system_faces"], now_iso()),
+    )
+    conn.execute("DELETE FROM reading_drafts WHERE printer_id = ?", (printer_id,))
+    reading_id = cur.lastrowid
+    row = conn.execute(
+        """
+        SELECT r.*, p.name AS printer_name,
+               prev.id AS prev_id, prev.counter AS prev_counter,
+               prev.system_faces AS prev_system_faces, prev.recorded_at AS prev_recorded_at
+          FROM meter_readings r
+          JOIN printers p ON p.id = r.printer_id
+          LEFT JOIN meter_readings prev
+                 ON prev.id = (SELECT MAX(id) FROM meter_readings
+                                WHERE printer_id = r.printer_id AND id < r.id)
+         WHERE r.id = ?
+        """,
+        (reading_id,),
+    ).fetchone()
+    return _reconcile_dict(conn, _reading_dict(conn, row))
+
+
+def list_readings(db_path: str) -> dict[str, Any]:
+    with db.reading(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT r.*, p.name AS printer_name,
+                   prev.id AS prev_id, prev.counter AS prev_counter,
+                   prev.system_faces AS prev_system_faces, prev.recorded_at AS prev_recorded_at
+              FROM meter_readings r
+              JOIN printers p ON p.id = r.printer_id
+              LEFT JOIN meter_readings prev
+                     ON prev.id = (SELECT MAX(id) FROM meter_readings
+                                    WHERE printer_id = r.printer_id AND id < r.id)
+             ORDER BY r.id
+            """
+        ).fetchall()
+        readings = [_reading_dict(conn, row) for row in rows]
+        checkins = [_reconcile_dict(conn, r) for r in readings]
+        return {"readings": readings, "checkins": checkins}
+
+
+def _reading_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    out = {
+        "id": row["id"],
+        "printer_id": row["printer_id"],
+        "printer_name": row["printer_name"],
+        "counter": row["counter"],
+        "system_faces": row["system_faces"],
+        "recorded_at": row["recorded_at"],
+        "previous_id": row["prev_id"],
+        "previous_counter": row["prev_counter"],
+        "previous_system_faces": row["prev_system_faces"],
+        "previous_recorded_at": row["prev_recorded_at"],
+        "has_interval": row["prev_id"] is not None,
+        "label": "首个读数" if row["prev_id"] is None else "区间",
+    }
+    if row["prev_id"] is None:
+        out["delta_counter"] = None
+        out["delta_system"] = None
+        out["difference"] = None
+    else:
+        out["delta_counter"] = row["counter"] - row["prev_counter"]
+        out["delta_system"] = row["system_faces"] - row["prev_system_faces"]
+        out["difference"] = out["delta_system"] - out["delta_counter"]
+    return out
+
+
+def _reconcile_dict(conn: sqlite3.Connection, reading: dict[str, Any]) -> dict[str, Any]:
+    """按相邻两次抄数圈定区间，列出完整/作废/待定印面数与系统-机身差。"""
+    out = dict(reading)
+    if not reading["has_interval"]:
+        out["faces"] = []
+        out["counts"] = {"complete": 0, "scrapped": 0, "in_progress": 0,
+                         "total": 0, "tail_pending": 0}
+        out["faces_on_paper"] = 0
+        out["classified"] = True
+        return out
+    low = reading["previous_system_faces"]
+    high = reading["system_faces"]
+    faces = [
+        f for f in _faces_for_printer(conn, reading["printer_id"])
+        if f["face_ordinal"] > low and f["face_ordinal"] <= high
+    ]
+    counts = _counts(faces)
+    # 只有该机最新一次抄数之后才出的印面才算“尚未归入区间”。更早的读数后面
+    # 已经有新读数，其尾部印面已经归入下一个区间。
+    is_latest = conn.execute(
+        "SELECT MAX(id) FROM meter_readings WHERE printer_id = ?",
+        (reading["printer_id"],),
+    ).fetchone()[0] == reading["id"]
+    latest = max_face_ordinal(conn, reading["printer_id"])
+    if is_latest and latest > high:
+        counts["tail_pending"] = latest - high
+        counts["classified"] = False
+    else:
+        counts["tail_pending"] = 0
+        counts["classified"] = True
+    out["faces"] = faces
+    out["counts"] = counts
+    out["faces_on_paper"] = counts["complete"] + counts["scrapped"]
+    return out
 
 
 def _document_dict(conn: sqlite3.Connection, document_id: int) -> dict[str, Any]:
@@ -512,6 +828,15 @@ def _serialize_job(conn: sqlite3.Connection, job: sqlite3.Row) -> dict[str, Any]
             (job["id"],),
         )
     ]
+    # 每张纸的印面归类：完整 / 作废 / 待定；重新分类随纸张状态实时更新。
+    faces = paper_face_counts(conn, job["id"])
+    out["paper_faces"] = [
+        {"sheet_no": sheet_no, **faces[sheet_no]}
+        for sheet_no in sorted(faces)
+    ]
+    out["printed_faces"] = sum(
+        p["complete"] + p["scrapped"] + p["in_progress"] for p in out["paper_faces"]
+    )
     return out
 
 
@@ -534,6 +859,8 @@ def _attempt_dict(conn: sqlite3.Connection, attempt: sqlite3.Row) -> dict[str, A
     out["required_back"] = bool(attempt["required_back"])
     out["front_printed"] = bool(attempt["front_printed"])
     out["back_printed"] = bool(attempt["back_printed"])
+    out["front_face_ordinal"] = attempt["front_face_ordinal"]
+    out["back_face_ordinal"] = attempt["back_face_ordinal"]
     return out
 
 
@@ -544,6 +871,21 @@ def _printer_dict(conn: sqlite3.Connection, printer: sqlite3.Row) -> dict[str, A
         (printer["id"],),
     ).fetchone()
     out = _row(printer)
+    out["system_faces"] = system_face_total(conn, printer["id"])
+    last = conn.execute(
+        "SELECT counter, system_faces, recorded_at FROM meter_readings WHERE printer_id = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (printer["id"],),
+    ).fetchone()
+    out["last_counter"] = last["counter"] if last else None
+    out["last_counter_at"] = last["recorded_at"] if last else None
+    draft = conn.execute(
+        "SELECT * FROM reading_drafts WHERE printer_id = ?", (printer["id"],)
+    ).fetchone()
+    out["draft_system_faces"] = draft["system_faces"] if draft else None
+    out["draft_started_at"] = draft["created_at"] if draft else None
+    # 上次登记读数时的系统累计出面数；之后的出纸还没归入区间。
+    out["last_system_faces"] = last["system_faces"] if last else 0
     out["job_id"] = None
     out["job_title"] = None
     out["segment_id"] = None
@@ -590,11 +932,29 @@ def get_state(db_path: str) -> dict[str, Any]:
                 "SELECT * FROM sheet_attempts ORDER BY id DESC LIMIT 500"
             )
         ]
+        reading_rows = conn.execute(
+            """
+            SELECT r.*, p.name AS printer_name,
+                   prev.id AS prev_id, prev.counter AS prev_counter,
+                   prev.system_faces AS prev_system_faces, prev.recorded_at AS prev_recorded_at
+              FROM meter_readings r
+              JOIN printers p ON p.id = r.printer_id
+              LEFT JOIN meter_readings prev
+                     ON prev.id = (SELECT MAX(id) FROM meter_readings
+                                    WHERE printer_id = r.printer_id AND id < r.id)
+             ORDER BY r.id
+            """
+        ).fetchall()
+        readings = [_reading_dict(conn, r) for r in reading_rows]
+        checkins = [_reconcile_dict(conn, r) for r in readings]
         return {
             "documents": documents,
             "jobs": jobs,
             "printers": printers,
             "records": attempts,
+            "readings": readings,
+            "checkins": checkins,
+            "drafts": _current_drafts(conn),
             "server_time": now_iso(),
         }
 
